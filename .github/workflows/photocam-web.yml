@@ -1,0 +1,92 @@
+name: Photocam Web Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, photocam-branding-khmer]
+    paths:
+      - "apps/photocraft-web/**"
+      - "crates/**"
+      - "packaging/web/**"
+      - ".github/workflows/photocam-web.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: photocam-web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Photocam by VH for Cloudflare Pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TRUNK_VERSION: "0.21.14"
+      CARGO_TERM_COLOR: always
+      CRAFT_I18N_REQUIRED: "1"
+    steps:
+      - name: Check out Photocam source
+        uses: actions/checkout@v4
+
+      - name: Check out pinned UI translations
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+
+      - name: Install Rust and WebAssembly target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+
+      - name: Install Trunk and wasm-opt
+        uses: storytold/craft-common-actions/actions/install-trunk@main
+        with:
+          trunk-version: ${{ env.TRUNK_VERSION }}
+
+      - name: Prepare licensed font assets, including Khmer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/photocam-fonts
+          git clone https://github.com/storytold/craft-fonts.git /tmp/craft-fonts
+          git -C /tmp/craft-fonts checkout cc9269cd8d8258785dac603fba3122e5d2556795
+          cp -a /tmp/craft-fonts/fonts /tmp/photocam-fonts/
+          git clone --depth 1 --branch master https://github.com/danhhong/NotoSansKhmer.git /tmp/noto-khmer
+          KHMER_FONT="/tmp/noto-khmer/Release/ttf/NotoSansKhmer-Regular.ttf"
+          test -n "$KHMER_FONT"
+          mkdir -p /tmp/photocam-fonts/fonts/noto-sans-khmer
+          cp "$KHMER_FONT" /tmp/photocam-fonts/fonts/noto-sans-khmer/NotoSansKhmer.ttf
+          cp /tmp/noto-khmer/OFL.txt /tmp/photocam-fonts/fonts/noto-sans-khmer/OFL.txt
+          HASH="$(sha256sum /tmp/photocam-fonts/fonts/noto-sans-khmer/NotoSansKhmer.ttf | cut -d' ' -f1)"
+          printf '\nNoto Sans Khmer | Regular | fonts/noto-sans-khmer/NotoSansKhmer.ttf | Khmr | OFL-1.1 | fonts/noto-sans-khmer/OFL.txt | %s | https://github.com/notofonts/khmer\n' "$HASH" >> /tmp/photocam-fonts/fonts/manifest.txt
+          echo "Khmer font prepared: $KHMER_FONT"
+
+      - name: Build and package Cloudflare Pages site
+        env:
+          PHOTOCRAFT_WEB_FONTS_DIR: /tmp/photocam-fonts
+          PHOTOCRAFT_WEB_WASM_OPT_CONVERGE: "0"
+        run: packaging/web/package.sh
+
+      - name: Verify packaged site and size limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="$(find dist/release -maxdepth 1 -name 'photocraft-web-*.zip' -print -quit)"
+          test -n "$ZIP"
+          unzip -t "$ZIP"
+          unzip -Z1 "$ZIP" | grep -q '/fonts/manifest.txt$'
+          unzip -Z1 "$ZIP" | grep -q 'fonts/noto-sans-khmer/NotoSansKhmer.ttf'
+          echo "### Photocam build" >> "$GITHUB_STEP_SUMMARY"
+          echo "Cloudflare Pages package: $ZIP" >> "$GITHUB_STEP_SUMMARY"
+          echo "Khmer fallback font and OFL licence are included." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Cloudflare Pages package
+        uses: actions/upload-artifact@v4
+        with:
+          name: photocam-by-vh-cloudflare-pages
+          path: dist/release/photocraft-web-*.zip
+          if-no-files-found: error
+          retention-days: 14
